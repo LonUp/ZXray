@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -39,6 +40,11 @@ type Session struct {
 	stop func()
 }
 
+type ownedProcess struct {
+	kill      func()
+	interrupt func() bool // nil for ordinary proxy mode
+}
+
 // Stop terminates the child and waits for it (including its logging pipe).
 func (s *Session) Stop() { s.stop(); <-s.Done }
 
@@ -46,14 +52,20 @@ func (s *Session) Stop() { s.stop(); <-s.Done }
 // Connecting to a potentially unrelated listener is not a readiness signal.
 // The context bounds startup, not the lifetime of the established session.
 func Start(ctx context.Context, exe string, port uint16, config []byte, log func(string)) (*Session, error) {
+	return start(ctx, exe, port, config, log, false)
+}
+
+func start(ctx context.Context, exe string, port uint16, config []byte, log func(string), tun bool) (*Session, error) {
 	cmd := exec.Command(exe, "run", "-format", "json", "-c", "stdin:")
 	cmd.Dir = filepath.Dir(exe)
-	// Xray otherwise merges configuration from XRAY_LOCATION_CONFDIR.
-	for _, entry := range os.Environ() {
-		key, _, _ := strings.Cut(entry, "=")
-		key = strings.ToLower(key)
-		if !strings.HasPrefix(key, "xray_") && !strings.HasPrefix(key, "xray.") {
-			cmd.Env = append(cmd.Env, entry)
+	if !tun {
+		// Xray otherwise merges configuration from XRAY_LOCATION_CONFDIR.
+		for _, entry := range os.Environ() {
+			key, _, _ := strings.Cut(entry, "=")
+			key = strings.ToLower(key)
+			if !strings.HasPrefix(key, "xray_") && !strings.HasPrefix(key, "xray.") {
+				cmd.Env = append(cmd.Env, entry)
+			}
 		}
 	}
 	in, err := cmd.StdinPipe()
@@ -62,7 +74,7 @@ func Start(ctx context.Context, exe string, port uint16, config []byte, log func
 	}
 	r, w := io.Pipe()
 	cmd.Stdout, cmd.Stderr = w, w
-	start, err := startOwned(cmd)
+	child, err := startOwned(cmd, tun)
 	if err != nil {
 		_ = in.Close()
 		_ = r.Close()
@@ -94,13 +106,16 @@ func Start(ctx context.Context, exe string, port uint16, config []byte, log func
 	go func() { _, _ = in.Write(config); _ = in.Close() }()
 	go func() {
 		_ = cmd.Wait()
-		start()
+		child.kill()
 		_ = w.Close()
 		<-readDone
 		_ = r.Close()
 		close(done)
 	}()
-	s := &Session{port, done, start}
+	s := &Session{port, done, child.kill}
+	if child.interrupt != nil {
+		s.stop = gracefulStop(done, child, log)
+	}
 	select {
 	case <-ctx.Done():
 		s.Stop()
@@ -117,6 +132,29 @@ func Start(ctx context.Context, exe string, port uint16, config []byte, log func
 	}
 }
 
+// Keep the job termination as a backstop, not the normal TUN shutdown: the
+// Xray signal handler should have time to close routes, adapter and WFP state.
+func gracefulStop(done <-chan struct{}, child ownedProcess, log func(string)) func() {
+	return sync.OnceFunc(func() {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		if child.interrupt() {
+			timer := time.NewTimer(6 * time.Second)
+			defer timer.Stop()
+			select {
+			case <-done:
+				return
+			case <-timer.C:
+			}
+		}
+		log("Xray: توقف نرم انجام نشد؛ بازیابی تنظیمات TUN لازم است")
+		child.kill()
+	})
+}
+
 // Xray's diagnostics can quote an entire encryption string or a URL. Never
 // forward arbitrary child text to the UI, clipboard or disk.
 func diagnostic(line string) string {
@@ -127,6 +165,11 @@ func diagnostic(line string) string {
 		return "Xray: پارامتر رمزنگاری یا دست‌دهی ML-KEM پذیرفته نشد"
 	case strings.Contains(l, "x509:") || strings.Contains(l, "certificate") && strings.Contains(l, "failed"):
 		return "Xray: خطای اعتبارسنجی گواهی؛ زمان سیستم و زنجیرهٔ اعتماد را بررسی کنید"
+	case strings.Contains(l, "unable to set routes") || strings.Contains(l, "unable to set dns") ||
+		strings.Contains(l, "unable to block") && strings.Contains(l, "outside the tun"):
+		return "Xray: اعمال مسیر، DNS یا فیلتر TUN ناموفق بود"
+	case strings.Contains(l, "wintun") && (strings.Contains(l, "failed") || strings.Contains(l, "access is denied")):
+		return "Xray: Wintun راه نیفتاد؛ درایور امضاشده، دسترسی ادمین و پیش‌نیازهای ویندوز را بررسی کنید"
 	case strings.Contains(l, "failed to start:"):
 		return "Xray: راه‌اندازی ناموفق؛ کانفیگ یا فایل‌های برنامه را بررسی کنید"
 	case strings.Contains(l, "no such host"):
@@ -145,11 +188,20 @@ func diagnostic(line string) string {
 // Probe verifies an HTTPS response via the local HTTP proxy. Redirects are not
 // followed; the caller explicitly chooses the one destination to contact.
 func Probe(ctx context.Context, port uint16, target string) (time.Duration, int, error) {
+	return probe(ctx, http.ProxyURL(&url.URL{Scheme: "http", Host: address(port)}), target)
+}
+
+// ProbeTUN uses the system routes, never proxy settings or environment proxies.
+func ProbeTUN(ctx context.Context, target string) (time.Duration, int, error) {
+	return probe(ctx, nil, target)
+}
+
+func probe(ctx context.Context, proxy func(*http.Request) (*url.URL, error), target string) (time.Duration, int, error) {
 	u, err := url.Parse(target)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
 		return 0, 0, errors.New("برای آزمون یک نشانی HTTPS بدون نام کاربری یا رمز وارد کنید")
 	}
-	tr := &http.Transport{Proxy: http.ProxyURL(&url.URL{Scheme: "http", Host: address(port)})}
+	tr := &http.Transport{Proxy: proxy}
 	defer tr.CloseIdleConnections()
 	c := &http.Client{Transport: tr, Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
