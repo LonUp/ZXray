@@ -26,6 +26,9 @@ XRAY_SOURCE_SHA = "adccbbb35f9efccae0884bfd46b9d439daee60aa543efa19e775799c74589
 GO_PATCH = "https://github.com/XTLS/go-win7/tree/1ca88374303662a73b209f1e7b0e72948ab5e8c1"
 GO_ASSET = "go-for-win7-linux-amd64.zip"
 GO_SHA = "b0a8a9f83b94409e41713b50218127843cf2dea2566333f980076abc6ebd47b9"
+WINTUN_ASSET = "wintun-0.14.1.zip"
+WINTUN_URL = f"https://www.wintun.net/builds/{WINTUN_ASSET}"
+WINTUN_SHA = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
 CORE_ASSETS = {
     "win7-64": "df87ef380c58d3e2286b4e49834f4b6a4819a8155ebf9124b4610b0d8148af7e",
     "win7-32": "48a8b160a0f45d21bd56aa81d74c2420758fa72abac75b4b6faf45767c5ef48f",
@@ -121,6 +124,7 @@ def build(cache, out):
         raise SystemExit("The pinned compiler is for Linux x86_64.")
     sdk = fetch(cache, f"{GO_REPO}/releases/download/{GO_TAG}/{GO_ASSET}", GO_ASSET, GO_SHA)
     source = fetch(cache, f"{XRAY_SOURCE}/{XRAY_COMMIT}", f"Xray-{XRAY_COMMIT}.tar.gz", XRAY_SOURCE_SHA)
+    wintun = fetch(cache, WINTUN_URL, WINTUN_ASSET, WINTUN_SHA)
     lock = lock_modules()
     with tempfile.TemporaryDirectory(dir=out) as tmp:
         go_dir = Path(tmp) / "toolchain"
@@ -152,10 +156,14 @@ def build(cache, out):
             with zipfile.ZipFile(core_zip(cache, asset)) as z:
                 (stage / "xray.exe").write_bytes(z.read("xray.exe"))
                 (stage / "licenses" / "Xray.txt").write_bytes(z.read("LICENSE"))
+            with zipfile.ZipFile(wintun) as z:
+                driver_arch = "amd64" if goarch == "amd64" else "x86"
+                (stage / "wintun.dll").write_bytes(z.read(f"wintun/bin/{driver_arch}/wintun.dll"))
+                (stage / "licenses" / "Wintun.txt").write_bytes(z.read("wintun/LICENSE.txt"))
             command(go, "build", "-trimpath", "-buildvcs=false", "-ldflags=-H=windowsgui -s -w -buildid=",
                     "-o", str(stage / "ZXray.exe"), "./cmd/zxray",
                     GOOS="windows", GOARCH=goarch, GO386="sse2", GOAMD64="v1", CGO_ENABLED="0")
-            for app in [stage / "ZXray.exe", stage / "xray.exe"]:
+            for app in [stage / "ZXray.exe", stage / "xray.exe", stage / "wintun.dll"]:
                 with app.open("rb") as f:
                     header = f.read(64)
                     f.seek(struct.unpack_from("<I", header, 60)[0])
@@ -168,13 +176,15 @@ def build(cache, out):
             (stage / "DEPENDENCIES.txt").write_text(
                 f"Xray-core {XRAY} {XRAY_COMMIT}\nSource: {XRAY_REPO}/tree/{XRAY_COMMIT}\n"
                 f"Upstream asset: Xray-{asset}.zip SHA-256 {CORE_ASSETS[asset]}\n"
+                f"Signed Wintun 0.14.1: {WINTUN_URL} SHA-256 {WINTUN_SHA}\n"
+                "Wintun source: https://git.zx2c4.com/wintun/tree/?h=0.14.1\n"
                 f"Go 1.27.3 source: {GO_BASE}\nWin7 patch source used to build ZXray: {GO_PATCH}\n"
                 f"Compiler archive {GO_ASSET} SHA-256 {GO_SHA}\n"
                 "Core Go version observed in its build metadata: go1.27.3. Upstream CI used its then-current patched SDK.\n"
                 "See xray-modules.tsv for exact module versions, checksums and source commits.\n",
                 encoding="utf-8",
             )
-            package = out / f"ZXray-Win7-{arch}-candidate.zip"
+            package = out / f"ZXray-Win7-{arch}-tun-candidate.zip"
             zip_tree(package, stage)
             packages.append(package)
             print(f"{package}: {digest(package)}")

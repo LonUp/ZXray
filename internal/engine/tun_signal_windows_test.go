@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -16,6 +17,10 @@ import (
 func TestTUNConsoleStop(t *testing.T) {
 	for i, arg := range os.Args {
 		if arg == "--zxray-console-child" && i+1 < len(os.Args) {
+			expectedTemp := filepath.Join(filepath.Dir(os.Args[i+1]), "temp")
+			if !strings.EqualFold(filepath.Clean(os.TempDir()), expectedTemp) {
+				t.Fatalf("driver scratch path is %q, want %q", os.TempDir(), expectedTemp)
+			}
 			interrupt := make(chan os.Signal, 1)
 			signal.Notify(interrupt, os.Interrupt)
 			defer signal.Stop(interrupt)
@@ -36,6 +41,9 @@ func TestTUNConsoleStop(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "temp"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	marker := filepath.Join(dir, "cleanup.txt")
 	cmd := exec.Command(exe, "-test.run=^TestTUNConsoleStop$", "-test.timeout=20s", "--", "--zxray-console-child", marker)
 	cmd.Dir = dir

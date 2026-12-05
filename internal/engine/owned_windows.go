@@ -93,9 +93,12 @@ func prepareTUNChild(cmd *exec.Cmd) error {
 		return fmt.Errorf("GetWindowsDirectoryW: %w", e)
 	}
 	root := syscall.UTF16ToString(win[:n])
+	// tunstate creates this protected subtree for the driver installer so
+	// cleanup can remove its remnants without walking unrelated directories.
+	temp := filepath.Join(cmd.Dir, "temp")
 	cmd.Env = []string{
 		"SystemRoot=" + root, "WINDIR=" + root, "SystemDrive=" + filepath.VolumeName(root),
-		"PATH=" + filepath.Join(root, "System32"), "TEMP=" + cmd.Dir, "TMP=" + cmd.Dir,
+		"PATH=" + filepath.Join(root, "System32"), "TEMP=" + temp, "TMP=" + temp,
 	}
 	// Isolate the elevated worker and the child from any inherited terminal.
 	// FreeConsole succeeds even when the worker is not currently attached.
