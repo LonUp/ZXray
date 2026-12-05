@@ -64,6 +64,7 @@ def main():
     p.add_argument("--xray", type=Path, required=True)
     p.add_argument("--packages", type=Path, required=True)
     p.add_argument("--focused", action="store_true", help="limit Wine testing to import, proxied HTTPS, and crash recovery")
+    p.add_argument("--repair-preflight", action="store_true", help="also exercise UAC IPC and no-op recovery in the disposable prefix")
     p.add_argument("--screens", type=Path, help="write evidence screenshots (requires Pillow)")
     args = p.parse_args()
     with tempfile.TemporaryDirectory(prefix="zxray-wine-") as temp:
@@ -151,7 +152,7 @@ def fixture(args, work, env, wine, drive):
 
 def smoke_arch(args, arch, work, env, wine, drive, prior, origin, cert, encrypted, updated, old, sub):
     dest = work / arch
-    with zipfile.ZipFile(args.packages / f'ZXray-Win7-{arch}-candidate.zip') as z:
+    with zipfile.ZipFile(args.packages / f'ZXray-Win7-{arch}-tun-candidate.zip') as z:
         z.extractall(dest)
     exe = dest / 'ZXray.exe'
     drive_file = dest / 'legacy.txt'
@@ -188,14 +189,19 @@ def smoke_arch(args, arch, work, env, wine, drive, prior, origin, cert, encrypte
         try:
             until(lambda: drive('show',optional=True) is not None, 'GUI window started')
             count(0)
+            assert drive('checked',116) == '0' and drive('checked',110) == '1', 'System Proxy must remain the default'
             drive('type',112,encrypted);drive('click',100);count(1)
             if args.focused:
                 port=connect()
+                assert drive('enabled',116) == '0', 'cannot change the mode while connected'
                 transfer(port,'http');transfer(port,'socks5h')
                 screenshot()
                 drive('crash');gui.wait(timeout=10)
                 check_released(port)
-                print(f'{arch}: GUI import, ML-KEM HTTPS via HTTP/SOCKS5 and WinINet restoration after crash OK',flush=True)
+                print(f'{arch}: default GUI import, HTTPS via HTTP/SOCKS5 and WinINet restoration after crash OK',flush=True)
+                check_tun_without_driver(exe, dest, env, wine, drive, prior)
+                if args.repair_preflight:
+                    check_tun_repair(exe, arch, env, wine, drive, prior)
                 return
             clipboard(encrypted)
             drive('click',105)
@@ -244,6 +250,51 @@ def smoke_arch(args, arch, work, env, wine, drive, prior, origin, cert, encrypte
         finally:
             if gui.poll() is None:
                 gui.kill()
+
+
+def check_tun_without_driver(exe, dest, env, wine, drive, prior):
+    driver = dest / 'wintun.dll'
+    parked = driver.with_suffix('.dll.test-parked')
+    driver.rename(parked)
+    try:
+        with sp.Popen(wine + [str(exe)], env=env) as gui:
+            try:
+                until(lambda: drive('show',optional=True) is not None, 'GUI relaunch for TUN preflight')
+                until(lambda: drive('count',104) == '1', 'saved profile still available')
+                drive('click',116)
+                until(lambda: drive('checked',116) == '1' and drive('enabled',110) == '0' and
+                      drive('checked',110) == '0', 'TUN selected independently')
+                drive('click',116)
+                until(lambda: drive('checked',116) == '0' and drive('checked',110) == '1', 'System Proxy preference restored')
+                drive('click',116)
+                until(lambda: drive('checked',116) == '1', 'TUN reselected')
+                drive('click',108)
+                until(lambda: 'TUN فعال نشد' in drive('text',114), 'missing driver reported without fallback')
+                assert json.loads(drive('proxy')) == prior, 'TUN failure changed System Proxy'
+                print(f'{dest.name}: TUN opt-in, missing-driver failure and no System Proxy fallback OK',flush=True)
+            finally:
+                if gui.poll() is None:
+                    drive('crash')
+    finally:
+        parked.rename(driver)
+
+
+def check_tun_repair(exe, arch, env, wine, drive, prior):
+    with sp.Popen(wine + [str(exe)], env=env) as gui:
+        try:
+            until(lambda: drive('show',optional=True) is not None, 'GUI relaunch for repair')
+            drive('click',117)
+            try:
+                until(lambda: 'بررسی بازیابی TUN کامل شد' in drive('text',115), 'repair worker completed')
+            except AssertionError as err:
+                raise AssertionError(drive('text',115)) from err
+            assert json.loads(drive('proxy')) == prior, 'repair without journal changed System Proxy'
+            drive('close')
+            assert gui.wait(timeout=10) == 0
+            print(f'{arch}: elevated TUN repair round-trip with no journal OK',flush=True)
+        finally:
+            if gui.poll() is None:
+                drive('crash')
 
 
 if __name__ == '__main__':

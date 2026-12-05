@@ -111,6 +111,11 @@ func main() {
 	switch op {
 	case "text":
 		fmt.Print(getText(control))
+	case "checked":
+		fmt.Print(send(control, 0x00f0, 0, 0))
+	case "enabled":
+		ok, _, _ := user.NewProc("IsWindowEnabled").Call(control)
+		fmt.Print(ok)
 	case "type":
 		user.NewProc("SendMessageW").Call(control, 0x0c, 0, uintptr(unsafe.Pointer(syscall.StringToUTF16Ptr(os.Args[3]))))
 	case "click":

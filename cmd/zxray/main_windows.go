@@ -18,6 +18,7 @@ import (
 	"github.com/LonUp/ZXray/internal/engine"
 	"github.com/LonUp/ZXray/internal/profile"
 	"github.com/LonUp/ZXray/internal/winproxy"
+	"github.com/LonUp/ZXray/internal/wintunrun"
 )
 
 const (
@@ -37,6 +38,8 @@ const (
 	targetID
 	statusID
 	logsID
+	tunID
+	repairTUNID
 )
 
 const (
@@ -63,14 +66,17 @@ type entry struct {
 
 type app struct {
 	hwnd, input, list, status, target, logs, proxy uintptr
+	tunMode, repairTUN                             uintptr
 	buttons                                        []uintptr
-	dir, catalogPath                               string
+	exe, dir, catalogPath                          string
 	options                                        defaults
 	catalog                                        profile.Catalog
 	rows                                           []entry
 	editing                                        *entry
 	session                                        *engine.Session
+	tunnel                                         *wintunrun.Session
 	proxyActive                                    bool
+	proxyBeforeTUN                                 uintptr
 	closing                                        bool
 	cancel                                         context.CancelFunc
 	result                                         chan func()
@@ -81,6 +87,12 @@ type app struct {
 func main() {
 	runtime.LockOSThread()
 	if handled, err := winproxy.Worker(os.Args[1:]); handled {
+		if err != nil {
+			os.Exit(1)
+		}
+		return
+	}
+	if handled, err := wintunrun.Worker(os.Args[1:]); handled {
 		if err != nil {
 			os.Exit(1)
 		}
@@ -102,7 +114,7 @@ func run() (retErr error) {
 		return err
 	}
 	dir := filepath.Dir(exe)
-	a := &app{dir: dir, catalogPath: filepath.Join(dir, "profiles.json"), result: make(chan func(), 1), coreLogs: make(chan string, 32)}
+	a := &app{exe: exe, dir: dir, catalogPath: filepath.Join(dir, "profiles.json"), result: make(chan func(), 1), coreLogs: make(chan string, 32)}
 	a.catalog, err = profile.Load(a.catalogPath)
 	if err != nil {
 		return fmt.Errorf("فهرست profiles.json خوانده نشد؛ برای جلوگیری از بازنویسی، برنامه متوقف شد: %w", err)
@@ -123,6 +135,9 @@ func run() (retErr error) {
 	defer func() {
 		if a.session != nil {
 			a.session.Stop()
+		}
+		if a.tunnel != nil {
+			retErr = errors.Join(retErr, a.tunnel.Stop())
 		}
 	}()
 	return a.messageLoop()
@@ -146,18 +161,22 @@ func (a *app) controls() {
 	button("ویرایش پیوند", 311, 275, 137, editID)
 	button("کپی پیوند", 182, 275, 123, exportID)
 	button("حذف", 107, 275, 69, deleteID)
+	a.repairTUN = widget(a, 0, "BUTTON", "بازیابی TUN", 0x10000, 12, 275, 89, 26, repairTUNID)
+	a.tunMode = widget(a, 0, "BUTTON", "TUN آزمایشی (ادمین)", 0x10000|3, 428, 307, 161, 24, tunID)
+	a.buttons = append(a.buttons, a.repairTUN, a.tunMode)
 	a.proxy = widget(a, 0, "BUTTON", "پروکسی سیستم", 0x10000|3, 595, 307, 145, 24, proxyID)
 	a.buttons = append(a.buttons, a.proxy)
 	if a.options.SystemProxy {
 		send(a.proxy, checkSet, 1, 0)
 	}
-	a.status = widget(a, 0, "STATIC", "قطع — یک سرور انتخاب کنید", 2, 12, 310, 574, 20, statusID)
+	a.status = widget(a, 0, "STATIC", "قطع — یک سرور انتخاب کنید", 2, 12, 310, 409, 20, statusID)
 	static("نشانی آزمون HTTPS", 607, 341, 132)
 	a.target = widget(a, 0, "EDIT", a.options.TestURL, flatEdit, 179, 339, 421, 24, targetID)
 	button("آزمون اتصال / تأخیر", 12, 337, 161, testID)
 	static("گزارش اتصال (فقط در حافظه)", 12, 369, 728)
 	a.logs = widget(a, 0, "EDIT", "", multiEdit|0x0800, 12, 390, 728, 112, logsID) // ES_READONLY
 	a.drawList(0)
+	a.syncModes()
 	setFocus.Call(a.input)
 }
 
@@ -266,9 +285,23 @@ func (a *app) command(id uintptr) {
 	case connectID:
 		a.connect()
 	case disconnectID:
-		a.disconnect(false)
+		if a.tunnel != nil {
+			a.stopTunnel()
+		} else {
+			a.disconnect(false)
+		}
 	case proxyID:
 		a.toggleProxy()
+	case tunID:
+		if a.tunSelected() {
+			a.proxyBeforeTUN = send(a.proxy, checkGet, 0, 0)
+			send(a.proxy, checkSet, 0, 0)
+		} else {
+			send(a.proxy, checkSet, a.proxyBeforeTUN, 0)
+		}
+		a.syncModes()
+	case repairTUNID:
+		a.repairTunnel()
 	case testID:
 		a.probe()
 	}
@@ -439,6 +472,7 @@ func (a *app) tick() {
 			enableWindow.Call(b, 1)
 		}
 		finish()
+		a.syncModes()
 		if a.closing {
 			a.finishClose()
 			return
@@ -454,6 +488,7 @@ func (a *app) tick() {
 		}
 	}
 drained:
+	a.observeTunnel()
 	if a.cancel == nil && a.session != nil {
 		select {
 		case <-a.session.Done:
@@ -467,6 +502,7 @@ drained:
 			}
 			put(a.status, "قطع — هسته متوقف شد")
 			a.note("Xray متوقف شد؛ دوباره اتصال را بزنید")
+			a.syncModes()
 		default:
 		}
 	}
@@ -476,6 +512,10 @@ func (a *app) connect() {
 	e, _, ok := a.selected()
 	if !ok {
 		a.note("ابتدا یک سرور انتخاب کنید")
+		return
+	}
+	if a.tunSelected() {
+		a.connectTunnel(e.p.URI)
 		return
 	}
 	port, err := engine.Port()
@@ -492,12 +532,7 @@ func (a *app) connect() {
 	wantProxy := send(a.proxy, checkGet, 0, 0) == 1
 	a.note("در حال آماده‌سازی Xray…")
 	a.job(8*time.Second, func(ctx context.Context) func() {
-		s, err := engine.Start(ctx, filepath.Join(a.dir, "xray.exe"), port, cfg, func(msg string) {
-			select {
-			case a.coreLogs <- msg:
-			default:
-			}
-		})
+		s, err := engine.Start(ctx, filepath.Join(a.dir, "xray.exe"), port, cfg, a.logCore)
 		return func() {
 			if a.closing {
 				if s != nil {
@@ -524,6 +559,9 @@ func (a *app) connect() {
 }
 
 func (a *app) toggleProxy() {
+	if a.tunSelected() {
+		return
+	}
 	if a.session == nil {
 		return
 	}
@@ -571,20 +609,32 @@ func (a *app) disconnect(exiting bool) bool {
 		a.session = nil
 		put(a.status, "قطع")
 		a.note("اتصال قطع شد")
+		a.syncModes()
 	}
 	return true
 }
 
 func (a *app) probe() {
-	if a.session == nil {
+	if a.session == nil && a.tunnel == nil {
 		a.note("ابتدا اتصال را بزنید")
 		return
 	}
-	port := a.session.Port
+	tunnel := a.tunnel
+	port := uint16(0)
+	if a.session != nil {
+		port = a.session.Port
+	}
 	target := strings.TrimSpace(text(a.target))
-	a.note("در حال آزمون HTTPS از طریق پروکسی…")
+	a.note("در حال آزمون HTTPS…")
 	a.job(13*time.Second, func(ctx context.Context) func() {
-		duration, code, err := engine.Probe(ctx, port, target)
+		var duration time.Duration
+		var code int
+		var err error
+		if tunnel != nil {
+			duration, code, err = probeTunnel(ctx, tunnel, target)
+		} else {
+			duration, code, err = engine.Probe(ctx, port, target)
+		}
 		return func() {
 			if a.closing {
 				return
@@ -609,7 +659,14 @@ func (a *app) beginClose() {
 	}
 	a.finishClose()
 }
-func (a *app) finishClose() { a.disconnect(true); u32.NewProc("DestroyWindow").Call(a.hwnd) }
+func (a *app) finishClose() {
+	if a.tunnel != nil {
+		a.stopTunnel()
+		return
+	}
+	a.disconnect(true)
+	u32.NewProc("DestroyWindow").Call(a.hwnd)
+}
 
 func readLimited(path string, limit int64) ([]byte, error) {
 	f, err := os.Open(path)

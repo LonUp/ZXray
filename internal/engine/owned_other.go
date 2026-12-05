@@ -7,9 +7,9 @@ import (
 	"sync"
 )
 
-func startOwned(cmd *exec.Cmd) (func(), error) {
+func startOwned(cmd *exec.Cmd, _ bool) (ownedProcess, error) {
 	if err := cmd.Start(); err != nil {
-		return nil, err
+		return ownedProcess{}, err
 	}
-	return sync.OnceFunc(func() { _ = cmd.Process.Kill() }), nil
+	return ownedProcess{kill: sync.OnceFunc(func() { _ = cmd.Process.Kill() })}, nil
 }

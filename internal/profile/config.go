@@ -13,6 +13,34 @@ func (p Profile) Config(port uint16) ([]byte, error) {
 	if port == 0 {
 		return nil, errInvalidConfig
 	}
+	return p.config(map[string]any{
+		"tag": "mixed-in", "listen": "127.0.0.1", "port": port, "protocol": "mixed",
+		"settings": map[string]any{"auth": "noauth", "udp": true, "ip": "127.0.0.1"},
+	})
+}
+
+// TUNConfig adds no local proxy listener. Xray routes IP traffic through the
+// same VLESS outbound as Config; the elevated supervisor supplies the names
+// of the owned adapter and the verified physical egress interface.
+func (p Profile) TUNConfig(adapter, physical string) ([]byte, error) {
+	if adapter == "" || physical == "" || adapter == physical || physical == "auto" {
+		return nil, errInvalidConfig
+	}
+	return p.config(map[string]any{
+		"tag": "tun-in", "protocol": "tun", "port": 0,
+		"settings": map[string]any{
+			"name": adapter, "desc": "ZXray", "mtu": 1500,
+			"gateway": []string{"198.18.0.1/30", "fd66:7a78:7261:79::1/126"},
+			"dns":     []string{"1.1.1.1", "1.0.0.1"},
+			// More specific than default routes without replacing them.
+			"autoSystemRoutingTable": []string{"0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"},
+			"autoOutboundsInterface": physical,
+			"autoSystemWfpBlockLeak": []string{"allexceptlan"},
+		},
+	})
+}
+
+func (p Profile) config(inbound map[string]any) ([]byte, error) {
 	parsed, _, err := parseURI(p.URI)
 	if err != nil {
 		return nil, errInvalidConfig
@@ -99,20 +127,8 @@ func (p Profile) Config(port uint16) ([]byte, error) {
 	}
 
 	config := map[string]any{
-		"log": map[string]any{"loglevel": "warning"},
-		"inbounds": []any{
-			map[string]any{
-				"tag":      "mixed-in",
-				"listen":   "127.0.0.1",
-				"port":     port,
-				"protocol": "mixed",
-				"settings": map[string]any{
-					"auth": "noauth",
-					"udp":  true,
-					"ip":   "127.0.0.1",
-				},
-			},
-		},
+		"log":      map[string]any{"loglevel": "warning"},
+		"inbounds": []any{inbound},
 		"outbounds": []any{
 			map[string]any{
 				"tag":      "proxy",
